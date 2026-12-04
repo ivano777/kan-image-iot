@@ -1,10 +1,13 @@
 # IVANO-03 — VWW LUT allocation protocol
 
-Draft for supervisor review before IVANO-04. The `test/ivano-03` branch starts from [kan-image-iot commit `c2e17e97`](https://github.com/KuznetsovKarazin/kan-image-iot/tree/c2e17e97e87436c177e18c0d451f1da6beea88e5), the revision pinned in Giovanni Napolitano's archived experiment notebook.
+Protocol for the IVANO-04 validation pilot. The `test/ivano-03` branch starts from [kan-image-iot commit `c2e17e97`](https://github.com/KuznetsovKarazin/kan-image-iot/tree/c2e17e97e87436c177e18c0d451f1da6beea88e5), the revision pinned in Giovanni Napolitano's archived experiment notebook.
 
 ## Research question
 
 Using the same trained checkpoint and the same overall memory budget, does choosing a LUT size for each KAN layer preserve more person-class recall than using a uniform size?
+
+A related approach is described by Yin et al., who vary the input and output bit widths of individual KAN functions to adjust LUT resolution and reduce FPGA resource use. This experiment varies LUT resolution by changing the number of samples per segment in each KAN layer, keeping the quantization format fixed, and compares person recall against a uniform allocation under the same memory budget.
+[Yin et al., Sections III and V](https://arxiv.org/html/2508.17069v1)
 
 ## Checkpoint and scope
 
@@ -20,7 +23,7 @@ The computed SHA-256 matched the value recorded on Trello: `03b4132217626a7a4e3f
 
 The archive's `config/exp01_bs512_config.json` records the training batch size (512) and the KAN input and hidden widths (64 and [24, 16, 8]). The four layer dimensions in `artifacts/lut_L16/manifest.json` confirm the full head shape, including the final two outputs. `results/EXP01_FP32_official_results.json` records `best_epoch: 49`.
 
-The CNN processes RGB images at 128 × 128 and produces 64 features. The initial scope is the KAN head, with widths `64 → 24 → 16 → 8 → 2`. Evaluate all variants on the same CNN features. Estimate the head separately from the image-to-CNN-to-KAN pipeline. ESP32-C3 is the proposed primary target, subject to agreement and memory checks.
+The CNN processes RGB images at 128 × 128 and produces 64 features. The initial scope is the KAN head, with widths `64 → 24 → 16 → 8 → 2`. Evaluate all variants on the same CNN features. Estimate the head separately from the image-to-CNN-to-KAN pipeline. Use ESP32-C3 for the later head-only measurements.
 
 ## Data and independence
 
@@ -44,7 +47,7 @@ Historical COCO IDs come from JPEG filenames. The VWW annotation JSONs map those
 
 The proposed test is sampled from the annotated images in `instances_train.json`. Of its 118,287 images, 100,000 have COCO IDs already present in the historical splits. Excluding them leaves `118,287 − 100,000 = 18,287` images. The Flickr ID checks against the historical splits and within the remaining pool yielded no further exclusions.
 
-These 18,287 images are the pool from which `select_coco_test.py` builds the proposed test manifest. The pool contains 6,618 `person` and 11,669 `no_person` images. The selector samples 2,000 per class with seed 42. Freeze the manifest before evaluation, subject to supervisor approval.
+These 18,287 images are the pool from which `select_coco_test.py` builds the proposed test manifest. The pool contains 6,618 `person` and 11,669 `no_person` images. The selector samples 2,000 per class with seed 42. The [COCO/VWW test manifest](results/coco-test-candidate.json) is frozen at commit `8978ffac` with SHA-256 `1ccb7b6d750ab2383a80e6c466bac50ed8084abb4fc7a5fe3f9a7ef95c0e4126`. This hash refers to the committed bytes with LF line endings. Use the frozen test set only after the evaluation code and configurations have been fixed.
 
 To reproduce the historical checks, run from the repository root with Python 3.10 or later. Both scripts use only the Python standard library.
 
@@ -86,7 +89,7 @@ python reproducibility/ivano-03/scripts/check_wake_vision_pair.py reproducibilit
 
 The two copies of the tennis photo had different SHA-256 hashes after the same 128 × 128 preprocessing. The visual review, shared Flickr ID and official Open Images–COCO mapping confirmed the source photo. The perceptual distances were 0/64 (pHash) and 6/256 (PDQ) for those two copies, and 36/64 and 126/256 for the food-container control.
 
-This exploratory result suggests using perceptual hashes alongside the existing checks. If a distance falls at or below a threshold established for that method, the audit could log a warning so the pair can be reviewed before making an exclusion decision. Setting the thresholds and assessing false positives and missed duplicates would require more known pairs, including visually similar but distinct photos. The proposed independent test remains the COCO candidate described above. [Official Open Images–COCO overlap CSV](https://storage.googleapis.com/openimages/v6/OID_COCO_overlaps.csv) · [Open Images audit](https://storage.googleapis.com/openimages/web/2022-06-21-overlaps-with-coco-and-flickr30k.html) · [JSON report](results/overlap/wake-vision-vs-historical-train/wake-vision-controls.json)
+This exploratory result suggests using perceptual hashes alongside the existing checks. If a distance falls at or below a threshold established for that method, the audit could log a warning so the pair can be reviewed before making an exclusion decision. Setting the thresholds and assessing false positives and missed duplicates would require more known pairs, including visually similar but distinct photos. The frozen COCO/VWW manifest defines the independent test. [Official Open Images–COCO overlap CSV](https://storage.googleapis.com/openimages/v6/OID_COCO_overlaps.csv) · [Open Images audit](https://storage.googleapis.com/openimages/web/2022-06-21-overlaps-with-coco-and-flickr30k.html) · [JSON report](results/overlap/wake-vision-vs-historical-train/wake-vision-controls.json)
 
 ### Preprocessor provenance and reproduction check
 
@@ -139,7 +142,7 @@ Run from the repository root with the historical dataset available.
 
 The candidate audit writes one folder per comparison (`candidate-vs-val`, `candidate-vs-train`, and `candidate-vs-test`) inside its timestamped run directory.
 
-The prepared candidate set contains 4,000 JPEGs, with 2,000 per class. The combined audit covered all images for each method and found zero matching pairs by COCO ID, Flickr photo ID or SHA-256 against historical [validation](results/overlap/candidate-vs-val/coco-candidate-vs-val.json) (4,830 images, 5.65 s), [training](results/overlap/candidate-vs-train/coco-candidate-vs-train.json) (100,000 images, 73.63 s), and [test](results/overlap/candidate-vs-test/coco-candidate-vs-test.json) (4,000 images, 3.23 s). SHA-256 covers byte-identical copies after preprocessing. The candidate set remains subject to supervisor approval.
+The prepared candidate set contains 4,000 JPEGs, with 2,000 per class. The combined audit covered all images for each method and found zero matching pairs by COCO ID, Flickr photo ID or SHA-256 against historical [validation](results/overlap/candidate-vs-val/coco-candidate-vs-val.json) (4,830 images, 5.65 s), [training](results/overlap/candidate-vs-train/coco-candidate-vs-train.json) (100,000 images, 73.63 s), and [test](results/overlap/candidate-vs-test/coco-candidate-vs-test.json) (4,000 images, 3.23 s). SHA-256 covers byte-identical copies after preprocessing.
 
 With the command above, each run writes its reports under `data/raw/ivano-03/overlap-reports/<timestamp>/`, with one subdirectory per split comparison. The published reports are stored under `results/overlap/`. The report includes file counts and coverage per method. Each matching pair appears once, with the detecting methods listed in COCO, Flickr, SHA-256 order. Paths are relative to the repository root. The script warns about matches and incomplete ID coverage, then continues through all three splits. As a future extension, expand the exploratory perceptual checks using [pHash](https://github.com/aetilius/pHash) or [PDQ](https://github.com/meta/ThreatExchange/tree/main/pdq) to flag possible resized or recompressed copies. Validate the distance threshold on known duplicate and distinct pairs, then review flagged pairs before excluding them.
 
@@ -151,32 +154,38 @@ The overlap checks are separate from the model evaluation in IVANO-04.
 |---|---|---|
 | Original FP32 | Original checkpoint and head computation | Reference recall |
 | Uniform LUT | `[16, 16, 16, 16]` | Historical baseline and budget reference |
-| Per-layer LUT | Choose one L per layer from `{8, 16, 32}` on validation | Compare recall under the same budget cap |
+| Per-layer LUT | Choose the sample count L for each layer on validation | Compare recall under the same budget cap |
 
 The archived `artifacts/lut_L16/manifest.json` records the uniform L=16 baseline and its conversion settings. Keep these settings across both LUT variants. Use spline-component tables, linear interpolation, asymmetric uint8 samples, FP16 scales and offsets, per-segment min/max, closed boundaries and a zero spline component outside the domain. Include the uniform tuple in the validation search. Select by person recall, breaking ties by higher person precision, then lower memory and lexicographic order. Report actual bytes and unused budget for each variant.
 
-For all variants, apply softmax to the two output logits and use the probability of the `person` class (index 1). Predict `person` when `p_person >= 0.37709295749664307` and `no_person` otherwise. Use this historical threshold as the proposed fixed threshold. It was selected by maximizing F1 on historical validation (`EXP01_validation_threshold_analysis.json`). At that threshold, `EXP01_LUT8_frozen_threshold_test.json` records `L=16` and 1,664 true positives out of 2,000 positives for both FP32 and the uniform LUT. Historical person recall was therefore `1,664 / 2,000 = 83.2%` for both, with an observed loss of `83.2% − 83.2% = 0` percentage points. This historical test overlaps validation.
+For all variants, apply softmax to the two output logits and use the probability of the `person` class (index 1). Predict `person` when `p_person >= 0.37709295749664307` and `no_person` otherwise. It was selected by maximizing F1 on historical validation (`EXP01_validation_threshold_analysis.json`). At that threshold, `EXP01_LUT8_frozen_threshold_test.json` records `L=16` and 1,664 true positives out of 2,000 positives for both FP32 and the uniform LUT. Historical person recall was therefore `1,664 / 2,000 = 83.2%` for both, with an observed loss of `83.2% − 83.2% = 0` percentage points. This historical test overlaps validation.
 
-After freezing the threshold, allocations and approved test manifest, evaluate FP32 first and the historical uniform LUT second on that independent test. Their recall values establish the reference and uniform baseline for the per-layer result on the same images. Report recall, precision, F1 and recall differences in percentage points. FP32 and the uniform LUT both achieved 83.2% person recall on the historical test. For the per-layer LUT, we propose a target of 0 percentage points of difference from FP32, measured on the same approved independent test set. The new FP32 result defines the reference for the new test. Agree on the acceptable loss with the supervisor before the campaign.
+The objective is zero person-recall loss relative to FP32. Report observed recall differences in percentage points relative to both FP32 and the uniform LUT. Use validation for the initial IVANO-04 runs and for selecting the per-layer allocation. Once the evaluation code and configurations are fixed, evaluate all three variants on the frozen independent test set and report person recall, precision and F1.
 
-Keep the historical checkpoint fixed for the primary comparison. The archived configuration `exp01_bs512_config.json` records KAN seed 42. The separate seed 42 in the candidate manifest determines which images are sampled. If latency is included, propose 10 warm-ups and 30 measured repetitions, with median and spread. The counts follow Giovanni's archived CPU procedure in `EXP01_CPU_latency_final_additive.json`. Confirm their use on the proposed ESP32-C3 target and retain the head-only scope for the initial comparison.
+Keep the historical checkpoint fixed for the primary comparison. The archived configuration `exp01_bs512_config.json` records KAN seed 42. The separate seed 42 in the candidate manifest determines which images are sampled. For the later ESP32-C3 phase, use 10 warm-up runs and 30 measured repetitions for the KAN head on precomputed features. Report the median and spread.
 
-### Diagnose layer sensitivity on validation
+### Validation pilot plan
 
-1. Run the frozen FP32 checkpoint on the historical validation images and record the input activations of each KAN layer. Plot their distributions and record the fraction outside the LUT domain.
-2. For selected connections, plot the original spline component, its LUT approximations at L = 8, 16 and 32, and the absolute approximation error. Use the observed input distribution to interpret where that error occurs.
-3. Starting at `[16, 16, 16, 16]`, change one layer to L = 8 or 32 at a time. For each of the eight diagnostic configurations, compare that layer's outputs with FP32 on the same layer inputs. Also measure end-to-end person recall at the fixed threshold and record the change in bytes. These diagnostic configurations may exceed the final memory cap.
-4. Validate complete allocations within the shared cap. Layer errors can interact as they propagate through the head, so the single-layer results help interpret the final comparison.
+Use the same historical checkpoint, CNN features and fixed decision threshold for all validation runs. Start with FP32, the uniform `[16, 16, 16, 16]` LUT and the eight single-layer variations listed below. Each variation changes the samples per segment in one layer.
 
-### Select the per-layer allocation on validation
+| Layer varied | L = 8 | L = 32 |
+|---|---|---|
+| 1 | `[8, 16, 16, 16]` | `[32, 16, 16, 16]` |
+| 2 | `[16, 8, 16, 16]` | `[16, 32, 16, 16]` |
+| 3 | `[16, 16, 8, 16]` | `[16, 16, 32, 16]` |
+| 4 | `[16, 16, 16, 8]` | `[16, 16, 16, 32]` |
 
-1. Enumerate the 81 tuples from `{8, 16, 32}` across the four KAN layers. Use the memory estimate below to retain tuples within the provisional 479,040-byte cap. This estimate admits 41 tuples, including the uniform reference. For example, `[16, 8, 32, 32]` is estimated at 470,592 bytes.
-2. Evaluate the reference, uniform LUT and eligible tuples on the same historical validation inputs using the fixed threshold. Apply the recall and tie-break rules above. Check the exported sizes before accepting an allocation and report its unused budget.
-3. Freeze the selected tuple, threshold and approved test manifest. Evaluate the three variants on that same manifest and report the recall difference in percentage points.
+The first validation table includes the four above-budget L = 32 runs as diagnostics, with their negative margins. Eligibility for the shared-budget comparison requires at most 479,040 bytes.
 
-The proposed budget is a shared upper bound. Under the current estimate, only the uniform tuple uses exactly 479,040 bytes with these candidates. Confirm the shared-cap interpretation with the supervisor. If identical byte use is required, revise the candidate sizes before running the experiment.
+Report person recall, person precision, actual persistent LUT bytes, remaining budget (`479,040 - actual bytes`), and recall differences versus FP32 and the uniform LUT in percentage points. Report the margin with its sign for every LUT configuration. A positive margin indicates spare capacity, zero indicates exact use of the cap, and a negative margin indicates excess storage. Use FP32 as the quality reference and mark its LUT storage and remaining LUT budget as not applicable. Share the commit and the first validation table on Trello. [Supervisor feedback](https://trello.com/c/JbWrkCvd)
 
-As a separate budget sensitivity check, we could evaluate allocations slightly above the uniform reference. The closest candidate is `[16, 16, 16, 32]` at 481,856 bytes, an increase of 2,816 bytes (0.59%). A 20% allowance would raise the cap to 574,848 bytes and admit 13 additional configurations. Any allowance should be agreed with the supervisor, and results should report both the recall change and the additional bytes.
+To interpret the validation results, inspect the input activation distributions and the fraction outside the LUT domain for each layer. For selected connections, compare the original spline with its LUT approximations and inspect the absolute error where validation inputs occur.
+
+### Compare eligible allocations on validation
+
+After the first table, compare eligible per-layer allocations using the cap and the selection criteria above. Include the suggested equal-storage comparison between `[16, 16, 16, 16]` and `[14, 24, 16, 16]`, checking the actual bytes from both exports.
+
+For LUT generation, use the layer loop in Alfredo's `c3-02/scripts/checkpoint_head.py` as a starting point. Pass the selected sample count for each layer to `build_lut_for_edges`. [Layer export loop](https://github.com/RodaRoller/esp32c3-kan-person-detection/blob/58af8bbbc9aea53aa4b2d6c34f3ac222566ec9f7/c3-02/scripts/checkpoint_head.py#L117-L129)
 
 ## Preliminary memory estimates
 
@@ -239,9 +248,9 @@ Transfer factor from layer a to layer b: F_(a→b) = C_a / C_b
 Maximum increase in layer b within the freed budget: ΔL_b = floor(r × F_(a→b))
 ```
 
-Here r is the number of samples per segment removed from layer a. Round the increase down to a whole number of samples per segment (rounding up would exceed the freed budget). A fractional result leaves some bytes unused. Exact byte matching requires an integer result and a supported L in layer b. For example, the first layer costs 16,896 bytes per increment and the second costs 4,224. Reducing L by two in the first layer frees 33,792 bytes, enough to increase L by eight in the second. The allocations [16, 16, 16, 16] and [14, 24, 16, 16] therefore have the same estimated storage. The latter illustrates the calculation and uses sizes outside the initial candidate set.
+Here r is the number of samples per segment removed from layer a. Round the increase down to a whole number of samples per segment (rounding up would exceed the freed budget). A fractional result leaves some bytes unused. Exact byte matching requires an integer result and a supported L in layer b. For example, the first layer costs 16,896 bytes per increment and the second costs 4,224. Reducing L by two in the first layer frees 33,792 bytes, enough to increase L by eight in the second. The allocations [16, 16, 16, 16] and [14, 24, 16, 16] therefore have the same estimated storage. The supervisor suggested this pair for a comparison at equal storage. Verify both exported sizes before the comparison.
 
-The historical total of 479,040 bytes is the provisional budget for the persistent arrays of the whole head. Confirm array sizes against each export and measure application Flash separately from the linker map and build report. [C3-02 memory accounting](https://trello.com/c/jiCcKrlI)
+The cap for the persistent LUT arrays and metadata of the KAN head is 479,040 bytes, the size of the historical uniform allocation. Confirm array sizes against each export and measure application Flash separately from the linker map and build report. [C3-02 memory accounting](https://trello.com/c/jiCcKrlI)
 
 ### Estimate and verify runtime RAM
 
