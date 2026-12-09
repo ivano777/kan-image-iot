@@ -3,7 +3,6 @@ import csv
 import hashlib
 import json
 import os
-import re
 import sys
 from importlib.metadata import version
 from pathlib import Path
@@ -14,17 +13,18 @@ import torch
 from torch.utils.data import DataLoader
 from torchvision import datasets, transforms
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
+from validation_plan import (
+    CLASS_NAMES, LUT_LAYER_DIMS, REPO_ROOT, UNIFORM_SAMPLES, read_plan, validate_base,
+    validate_baselines, validate_input_paths, validate_run,
+)
+
 sys.path.insert(0, str(REPO_ROOT / "src"))
 from models.kan_model import KANImageClassifier
 from utils.metrics import calculate_metrics
 
 PERSON_THRESHOLD = 0.37709295749664307
 THRESHOLD_DIAGNOSTIC_WINDOW = 0.001
-CLASS_NAMES = ["no_person", "person"]
 LUT_BUDGET = 479040
-LUT_LAYER_DIMS = ((64, 24), (24, 16), (16, 8), (8, 2))
-UNIFORM_SAMPLES = (16, 16, 16, 16)
 LUT_BUILD_CONFIG = {
     "interp": "linear",
     "y_range_method": "minmax",
@@ -87,18 +87,17 @@ def load_validation(path, batch_size):
 
 
 def activate_lut_kan(lut_kan):
-    lut_kan = lut_kan.resolve()
-    if not (lut_kan / "src/quant/lut_io.py").is_file():
-        raise ValueError(f"LUT-KAN source not found under {lut_kan}")
-    sys.path.insert(0, str(lut_kan))
+    sys.path.insert(0, str(lut_kan.resolve()))
 
 
-def prepare_lut(model, lut_dir, lut_samples, layer_cache):
-    if lut_dir is not None:
-        lut_files = sorted(lut_dir.glob("layer*_L16_uint8_asym_fp16.npz"))
-        if len(lut_files) != len(LUT_LAYER_DIMS):
-            raise ValueError(f"Expected four uniform LUT files under {lut_dir}, found {len(lut_files)}")
+def find_archived_luts(lut_dir):
+    lut_files = sorted(path for path in lut_dir.glob("layer*_L16_uint8_asym_fp16.npz") if path.is_file())
+    if len(lut_files) != len(LUT_LAYER_DIMS):
+        raise ValueError(f"Expected four uniform LUT files under {lut_dir}, found {len(lut_files)}")
+    return lut_files
 
+
+def prepare_lut(model, lut_files, lut_samples, layer_cache):
     from src.kernels.lut_backend_dense_numba import warmup_numba
     from src.kernels.lut_contract import pack_dense_layer
     from src.models.kan_wrapper import PyKANSingleLayerAdapter
@@ -118,7 +117,7 @@ def prepare_lut(model, lut_dir, lut_samples, layer_cache):
         edges = adapter.extract_edges()
         if (adapter.in_dim, adapter.out_dim) != (in_dim, out_dim) or len(edges) != in_dim * out_dim:
             raise ValueError(f"Unexpected checkpoint layout for layer {layer_idx}")
-        if lut_dir is None:
+        if lut_files is None:
             artifact = build_lut_for_edges(edges, L=samples, **LUT_BUILD_CONFIG)
         else:
             lut_file = lut_files[layer_idx]
@@ -137,9 +136,9 @@ def prepare_lut(model, lut_dir, lut_samples, layer_cache):
     return packed_layers, layer_bytes
 
 
-def record_prediction_checks(checks, batch_scores, uniform_name, labels, start, threshold):
-    reference_logits, reference_prob = batch_scores[uniform_name]
-    checks[uniform_name]["near_threshold"] += int(
+def record_prediction_checks(checks, batch_scores, reference_name, labels, start, threshold):
+    reference_logits, reference_prob = batch_scores[reference_name]
+    checks[reference_name]["near_threshold"] += int(
         np.count_nonzero(np.abs(reference_prob - threshold) <= THRESHOLD_DIAGNOSTIC_WINDOW)
     )
     reference_predictions = reference_prob >= threshold
@@ -151,26 +150,27 @@ def record_prediction_checks(checks, batch_scores, uniform_name, labels, start, 
             check["changes"].append({
                 "image_index": start + int(index) + 1,
                 "true_class": CLASS_NAMES[labels[index]],
-                "uniform_probability": float(reference_prob[index]),
+                "reference_probability": float(reference_prob[index]),
                 "variant_probability": float(probabilities[index]),
-                "uniform_prediction": CLASS_NAMES[int(reference_predictions[index])],
+                "reference_prediction": CLASS_NAMES[int(reference_predictions[index])],
                 "variant_prediction": CLASS_NAMES[int(predictions[index])],
             })
 
 
-def evaluate_heads(model, loader, packed_runs, threshold, fp32_name, uniform_name):
+def evaluate_heads(model, loader, packed_runs, threshold, fp32_name, reference_names):
     if packed_runs:
         from src.kernels.lut_backend_dense_numba import forward_dense_numba
 
     labels = []
     predictions = []
     lut_predictions = {name: [] for name in packed_runs}
-    checks = {
-        name: {"logit_abs_error_sum": 0.0, "changes": []}
-        for name in (fp32_name, *packed_runs)
-    } if uniform_name is not None else {}
-    if checks:
-        checks[uniform_name]["near_threshold"] = 0
+    checks = {}
+    for reference_name in reference_names:
+        checks[reference_name] = {
+            name: {"logit_abs_error_sum": 0.0, "changes": []}
+            for name in (fp32_name, *packed_runs)
+        }
+        checks[reference_name][reference_name]["near_threshold"] = 0
     processed = 0
     with torch.inference_mode():
         for images, target in loader:
@@ -194,8 +194,11 @@ def evaluate_heads(model, loader, packed_runs, threshold, fp32_name, uniform_nam
                     lut_predictions[name].append(person_lut_probability >= threshold)
                     if checks:
                         batch_scores[name] = (lut_logits, person_lut_probability)
+            for reference_name, reference_checks in checks.items():
+                record_prediction_checks(
+                    reference_checks, batch_scores, reference_name, target.numpy(), processed, threshold
+                )
             if checks:
-                record_prediction_checks(checks, batch_scores, uniform_name, target.numpy(), processed, threshold)
                 processed += len(target)
 
     y_true = torch.cat(labels).numpy()
@@ -208,46 +211,13 @@ def evaluate_heads(model, loader, packed_runs, threshold, fp32_name, uniform_nam
 
 
 def load_plan(path):
-    from src.utils.config import load_yaml
-
-    plan = load_yaml(path)
-    base = plan.get("base")
-    required = {"validation", "batch_size", "person_threshold", "lut_budget_bytes"}
-    if set(plan) != {"base", "runs"} or not isinstance(base, dict) or set(base) != required:
-        raise ValueError("Expected base with validation, batch_size, person_threshold and lut_budget_bytes")
-    if not isinstance(base["validation"], str) or not base["validation"].strip():
-        raise ValueError("base.validation must be a non-empty path")
-    for key in ("batch_size", "lut_budget_bytes"):
-        if type(base[key]) is not int or base[key] < 1:
-            raise ValueError(f"base.{key} must be a positive integer")
-    threshold = base["person_threshold"]
-    if type(threshold) not in (int, float) or not 0 <= threshold <= 1:
-        raise ValueError("base.person_threshold must be between 0 and 1")
-
-    entries = plan["runs"]
-    if not isinstance(entries, list):
-        raise ValueError("runs must be a list")
+    base, entries = read_plan(path)
+    validate_base(base)
     runs = {}
     for entry in entries:
-        if not isinstance(entry, dict):
-            raise ValueError("Each run must be a mapping")
-        name, kind = entry.get("name"), entry.get("type")
-        if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name) or name in runs:
-            raise ValueError(f"Invalid or duplicate run name: {name!r}")
-        if kind == "fp32" and set(entry) == {"name", "type"}:
-            runs[name] = None
-        elif kind == "lut" and set(entry) == {"name", "type", "lut_samples"}:
-            samples = entry["lut_samples"]
-            if not isinstance(samples, list) or len(samples) != len(LUT_LAYER_DIMS) or any(
-                type(value) is not int or value < 2 for value in samples
-            ):
-                raise ValueError(f"{name}: lut_samples requires four integers of at least 2")
-            runs[name] = tuple(samples)
-        else:
-            raise ValueError(f"{name}: expected an FP32 run or a LUT run with lut_samples")
-
-    if list(runs.values()).count(None) != 1 or list(runs.values()).count(UNIFORM_SAMPLES) != 1:
-        raise ValueError("The plan must contain one FP32 run and one uniform L=16 run")
+        name, samples = validate_run(entry, runs)
+        runs[name] = samples
+    validate_baselines(runs.values())
     return base, runs
 
 
@@ -257,11 +227,16 @@ def write_report(path, report):
     print(f"Report: {path}")
 
 
-def write_table(path, reports):
+def prediction_columns(reference_name):
+    return f"logit_mae_vs_{reference_name}", f"changed_predictions_vs_{reference_name}"
+
+
+def write_table(path, reports, references):
     fields = (
         "name", "variant", "lut_samples_per_segment", "person_recall", "person_precision",
         "lut_bytes", "remaining_budget_bytes", "recall_delta_vs_fp32_pp", "recall_delta_vs_uniform_pp",
-        "precision_delta_vs_uniform_pp", "logit_mae_vs_uniform", "changed_predictions_vs_uniform",
+        "precision_delta_vs_uniform_pp",
+        *(column for label in references.values() for column in prediction_columns(label)),
     )
     with path.open("w", newline="", encoding="utf-8") as file:
         writer = csv.DictWriter(file, fieldnames=fields)
@@ -275,21 +250,25 @@ def write_table(path, reports):
     print(f"Table: {path}")
 
 
-def write_prediction_log(path, reports, checks, uniform_name, threshold):
+def write_prediction_log(path, reports, checks, references, threshold):
     with path.open("w", encoding="utf-8") as file:
-        print(f"Reference: {uniform_name} | person threshold: {threshold:.17g}", file=file)
-        count = checks[uniform_name]["near_threshold"]
-        samples = reports[uniform_name]["samples"]
-        print(f"Reference images within {THRESHOLD_DIAGNOSTIC_WINDOW:g} of the threshold: {count} / {samples}", file=file)
-        print("Image index is one-based in validation loader order.", file=file)
-        for name, report in reports.items():
-            print(f"{name} | logit MAE: {report['logit_mae_vs_uniform']:.9g} | "
-                  f"changed predictions: {report['changed_predictions_vs_uniform']} / {report['samples']}",
-                  file=file)
-            for change in checks[name]["changes"]:
-                print(f"  image {change['image_index']} | true={change['true_class']} | "
-                      f"p(person) {change['uniform_probability']:.9f} -> {change['variant_probability']:.9f} | "
-                      f"{change['uniform_prediction']} -> {change['variant_prediction']}", file=file)
+        for index, (reference_name, label) in enumerate(references.items()):
+            if index:
+                print(file=file)
+            mae_column, changed_column = prediction_columns(label)
+            reference_checks = checks[reference_name]
+            print(f"Reference: {reference_name} | person threshold: {threshold:.17g}", file=file)
+            count = reference_checks[reference_name]["near_threshold"]
+            samples = reports[reference_name]["samples"]
+            print(f"Reference images within {THRESHOLD_DIAGNOSTIC_WINDOW:g} of the threshold: {count} / {samples}", file=file)
+            print("Image index is one-based in validation loader order.", file=file)
+            for name, report in reports.items():
+                print(f"{name} | logit MAE: {report[mae_column]:.9g} | "
+                      f"changed predictions: {report[changed_column]} / {report['samples']}", file=file)
+                for change in reference_checks[name]["changes"]:
+                    print(f"  image {change['image_index']} | true={change['true_class']} | "
+                          f"p(person) {change['reference_probability']:.9f} -> {change['variant_probability']:.9f} | "
+                          f"{change['reference_prediction']} -> {change['variant_prediction']}", file=file)
     print(f"Prediction checks: {path}")
 
 
@@ -306,7 +285,10 @@ def main():
     lut_source.add_argument("--config", type=Path, help="YAML validation plan.")
     parser.add_argument("--lut-output", type=Path, help="JSON output for the LUT configuration.")
     parser.add_argument("--output-dir", type=Path, help="Output directory for the YAML validation plan.")
+    parser.add_argument("--prediction-references", nargs="*", help="Run names to compare image by image.")
     args = parser.parse_args()
+    if args.prediction_references is not None and not args.config:
+        parser.error("--prediction-references requires --config")
     threshold, budget = PERSON_THRESHOLD, LUT_BUDGET
     if args.config:
         if not args.lut_kan or not args.output_dir:
@@ -326,11 +308,11 @@ def main():
         if args.lut_output and args.output.resolve() == args.lut_output.resolve():
             parser.error("--output and --lut-output must identify different files")
 
-    model, epoch = load_model(args.checkpoint)
-    if args.lut_kan:
-        activate_lut_kan(args.lut_kan)
     if args.config:
-        base, runs = load_plan(args.config)
+        try:
+            base, runs = load_plan(args.config)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
         validation = REPO_ROOT / base["validation"]
         batch_size = base["batch_size"]
         threshold = base["person_threshold"]
@@ -341,19 +323,35 @@ def main():
         if args.lut_output:
             runs["lut"] = tuple(args.lut_samples) if args.lut_samples else UNIFORM_SAMPLES
 
+    fp32_name = next(name for name, samples in runs.items() if samples is None)
+    uniform_name = next((name for name, samples in runs.items() if samples == UNIFORM_SAMPLES), None)
+    references = {}
+    if args.config:
+        if args.prediction_references is None:
+            references = {uniform_name: "uniform"}
+        else:
+            unknown = set(args.prediction_references) - runs.keys()
+            if unknown:
+                parser.error(f"Unknown prediction references: {', '.join(sorted(unknown))}")
+            references = {name: name for name in args.prediction_references}
+
+    try:
+        validate_input_paths(validation, args.checkpoint, args.lut_kan)
+        lut_files = find_archived_luts(args.lut_dir) if args.lut_dir else None
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    if args.lut_kan:
+        activate_lut_kan(args.lut_kan)
     loader = load_validation(validation, batch_size)
+    model, epoch = load_model(args.checkpoint)
     packed_runs, layer_sizes, layer_cache = {}, {}, {}
     for name, samples in runs.items():
         if samples is not None:
-            packed_runs[name], layer_sizes[name] = prepare_lut(model, args.lut_dir, samples, layer_cache)
+            packed_runs[name], layer_sizes[name] = prepare_lut(model, lut_files, samples, layer_cache)
             print(f"Prepared {name}, L={list(samples)}: {sum(layer_sizes[name])} B", flush=True)
     print(f"Evaluating FP32 and {len(packed_runs)} LUT configuration(s) on {len(loader.dataset)} validation images",
           flush=True)
-    fp32_name = next(name for name, samples in runs.items() if samples is None)
-    uniform_name = next((name for name, samples in runs.items() if samples == UNIFORM_SAMPLES), None)
-    metrics, lut_metrics, checks = evaluate_heads(
-        model, loader, packed_runs, threshold, fp32_name, uniform_name if args.config else None
-    )
+    metrics, lut_metrics, checks = evaluate_heads(model, loader, packed_runs, threshold, fp32_name, references)
     uniform_recall = float(lut_metrics[uniform_name]["recall"]) if uniform_name is not None else None
     report = {
         "variant": "fp32",
@@ -408,12 +406,13 @@ def main():
     if args.config:
         uniform_precision = reports[uniform_name]["person_precision"]
         for name, result in reports.items():
-            check = checks[name]
             result["precision_delta_vs_uniform_pp"] = (result["person_precision"] - uniform_precision) * 100
-            result["logit_mae_vs_uniform"] = float(
-                check["logit_abs_error_sum"] / (result["samples"] * len(CLASS_NAMES))
-            )
-            result["changed_predictions_vs_uniform"] = len(check["changes"])
+            for reference_name, label in references.items():
+                mae_column, changed_column = prediction_columns(label)
+                check = checks[reference_name][name]
+                result[mae_column] = float(check["logit_abs_error_sum"] / (result["samples"] * len(CLASS_NAMES)))
+                result[changed_column] = len(check["changes"])
+
 
     for name, result in reports.items():
         print(f"{name}: person recall {result['person_recall']:.2%} | precision {result['person_precision']:.2%}")
@@ -423,8 +422,9 @@ def main():
             path = args.output if name == "fp32" else args.lut_output
         write_report(path, result)
     if args.config:
-        write_table(args.output_dir / "validation-results.csv", reports)
-        write_prediction_log(args.output_dir / "prediction-checks.log", reports, checks, uniform_name, threshold)
+        write_table(args.output_dir / "validation-results.csv", reports, references)
+        if references:
+            write_prediction_log(args.output_dir / "prediction-checks.log", reports, checks, references, threshold)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,8 @@
 
 Evaluate the historical checkpoint on the 4,830 validation images documented in the [IVANO-03 protocol](../ivano-03/README.md).
 
+The [LUT allocation selection](../ivano-04-selection/README.md) continues IVANO-04 after the pilot.
+
 From the repository root, install the project dependencies if needed. The checkpoint was built with PyKAN 0.2.8.
 
 ```powershell
